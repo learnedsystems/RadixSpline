@@ -254,4 +254,109 @@ TYPED_TEST(RadixSplineTest, Serialize) {
               rs_deserialized.GetEstimatedPosition(key));
 }
 
+TYPED_TEST(RadixSplineTest, LargeRadixBucketsBinarySearchAndCorridorBounds) {
+  using KeyType = typename TestFixture::KeyType;
+  // Verify compact spline construction on a strictly linear CDF (2 spline
+  // points; fails if orientation checks degenerate to emitting every key).
+  {
+    const size_t n = 1024;
+    std::vector<KeyType> linear(n);
+    for (size_t i = 0; i < n; ++i) linear[i] = static_cast<KeyType>(i * 5 + 3);
+    rs::Builder<KeyType> rsb(linear.front(), linear.back(),
+                             /*num_radix_bits=*/4,
+                             /*max_error=*/8);
+    for (const auto& key : linear) rsb.AddKey(key);
+    const auto rs = rsb.Finalize();
+    const size_t max_expected_bytes = sizeof(rs::RadixSpline<KeyType>) +
+                                      ((1u << 4) + 2) * sizeof(uint32_t) +
+                                      4 * sizeof(rs::Coord<KeyType>);
+    ASSERT_LE(rs.GetSize(), max_expected_bytes);
+  }
+
+  // Build both convex (increasing slope) and concave (decreasing slope) CDFs
+  // with many spline points per radix bucket (>= 32) so both upper/lower
+  // corridor limit tightening and branchless binary search are exercised.
+  const size_t n = 4096;
+  std::vector<KeyType> convex_keys;
+  std::vector<KeyType> concave_keys;
+  convex_keys.reserve(n);
+  concave_keys.reserve(n);
+  for (size_t i = 0; i < n; ++i) {
+    convex_keys.push_back(static_cast<KeyType>(i * i * 3 + (i % 7) * 2 + i));
+    const size_t rev = n - 1 - i;
+    const size_t max_val = (n - 1) * (n - 1) * 3 + 20 + (n - 1);
+    concave_keys.push_back(
+        static_cast<KeyType>(max_val - (rev * rev * 3 + (rev % 7) * 2 + rev)));
+  }
+  for (const auto& keys : {convex_keys, concave_keys}) {
+    for (size_t radix_bits : {size_t{2}, size_t{4}, size_t{6}}) {
+      for (size_t max_error : {size_t{1}, size_t{2}, size_t{8}}) {
+        rs::Builder<KeyType> rsb(keys.front(), keys.back(), radix_bits,
+                                 max_error);
+        for (const auto& key : keys) rsb.AddKey(key);
+        const auto rs = rsb.Finalize();
+
+        // Spline must remain much smaller than storing every key.
+        ASSERT_LT(rs.GetSize(),
+                  sizeof(rs::RadixSpline<KeyType>) +
+                      ((1u << radix_bits) + 2) * sizeof(uint32_t) +
+                      (n / 2) * sizeof(rs::Coord<KeyType>));
+
+        // Verify every present key and adjacent absent keys.
+        for (size_t i = 0; i < n; ++i) {
+          const KeyType key = keys[i];
+          const rs::SearchBound bound = rs.GetSearchBound(key);
+          ASSERT_LE(bound.begin, i) << "i=" << i << " rb=" << radix_bits;
+          ASSERT_GT(bound.end, i) << "i=" << i << " rb=" << radix_bits;
+          ASSERT_TRUE(BoundContains(keys, bound, key));
+
+          const double est = rs.GetEstimatedPosition(key);
+          ASSERT_LE(std::fabs(est - static_cast<double>(i)),
+                    static_cast<double>(max_error) + 1.0)
+              << "i=" << i << " rb=" << radix_bits << " err=" << max_error;
+
+          if (i + 1 < n && keys[i] + 1 < keys[i + 1]) {
+            const KeyType absent = keys[i] + 1;
+            const rs::SearchBound ab = rs.GetSearchBound(absent);
+            const auto it = std::lower_bound(keys.begin() + ab.begin,
+                                             keys.begin() + ab.end, absent);
+            ASSERT_EQ(static_cast<size_t>(it - keys.begin()), i + 1)
+                << "absent=" << absent << " rb=" << radix_bits;
+          }
+        }
+      }
+    }
+  }
+}
+
+TYPED_TEST(RadixSplineTest, SkewedLargeBucketsWithDuplicates) {
+  using KeyType = typename TestFixture::KeyType;
+  const size_t n = 4096;
+  std::mt19937 g(12345);
+  std::lognormal_distribution<double> d(0.0, 2.0);
+  std::vector<double> raw(n);
+  for (size_t i = 0; i < n; ++i) raw[i] = d(g);
+  const auto mm = std::minmax_element(raw.begin(), raw.end());
+  const double diff = *mm.second - *mm.first;
+  const double domain =
+      static_cast<double>(std::numeric_limits<KeyType>::max() / 2);
+  std::vector<KeyType> keys;
+  keys.reserve(n);
+  for (size_t i = 0; i < n; ++i) {
+    keys.push_back(
+        static_cast<KeyType>(((raw[i] - *mm.first) / diff) * domain));
+  }
+  std::sort(keys.begin(), keys.end());
+
+  rs::Builder<KeyType> rsb(keys.front(), keys.back(), /*num_radix_bits=*/6,
+                           /*max_error=*/2);
+  for (const auto& key : keys) rsb.AddKey(key);
+  const auto rs = rsb.Finalize();
+
+  for (const auto& key : keys) {
+    ASSERT_TRUE(BoundContains(keys, rs.GetSearchBound(key), key))
+        << "key: " << key;
+  }
+}
+
 }  // namespace

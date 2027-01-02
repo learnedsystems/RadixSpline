@@ -68,6 +68,15 @@ class RadixSpline {
   }
 
  private:
+  static uint32_t SelectIndex(bool cond, uint32_t if_true, uint32_t if_false) {
+#if defined(__has_builtin)
+#if __has_builtin(__builtin_unpredictable)
+    return __builtin_unpredictable(cond) ? if_true : if_false;
+#endif
+#endif
+    return cond ? if_true : if_false;
+  }
+
   // Returns the index of the spline point that marks the end of the spline
   // segment that contains the `key`: `key` ∈ (spline[index - 1], spline[index]]
   size_t GetSplineSegment(const KeyType key) const {
@@ -84,13 +93,16 @@ class RadixSpline {
       return current;
     }
 
-    // Do binary search over narrowed range.
-    const auto lb = std::lower_bound(
-        spline_points_.begin() + begin, spline_points_.begin() + end, key,
-        [](const Coord<KeyType>& coord, const KeyType key) {
-          return coord.x < key;
-        });
-    return std::distance(spline_points_.begin(), lb);
+    // Do branchless binary search over narrowed range.
+    uint32_t base = begin;
+    uint32_t len = end - begin;
+    while (len > 1) {
+      const uint32_t half = len >> 1;
+      base =
+          SelectIndex(spline_points_[base + half].x < key, base + half, base);
+      len -= half;
+    }
+    return base + (spline_points_[base].x < key);
   }
 
   KeyType min_key_;
